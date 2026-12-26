@@ -37,7 +37,3 @@ The 0.1.0 candidate was exercised on Windows 11 23H2, using Node 24, Playwright 
 For a manual smoke test, open the saved HTML while offline. Export the sample, inspect the two numbered duplicates and one case collision, then select two parent levels. All three collisions should disappear. Switch language, clear and undo. Reopen the file to verify the language preference.
 
 These checks use local file URLs and browser automation. They do not test macOS, mobile devices, browser-specific save prompts, screen reader output, OS scaling or resource limits on every machine. The size cap is tested by metadata. Large exports may still exceed available memory.
-
-## 中文复验说明
-
-日常使用只需打开 HTML。开发测试按上方命令运行。将浏览器测试第一行输出的文件夹路径交给 Python 脚本，核对 ZIP 完整性和副本字节。手工走查时，先导出示例，再选两级父目录，示例的三处冲突应全部消失。切换语言后清空并撤销，再重开检查语言记忆。验证环境为 Windows 桌面版 Edge 和 Chrome，未进行 macOS 真机或读屏器实测。
