@@ -1,0 +1,1188 @@
+<!doctype html>
+
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!--
+MIT License
+
+Copyright (c) 2026 xytlx
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<meta name="version" content="0.1.0">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>LXParentStamp</title>
+<script id="core">
+'use strict';
+const encoder = new TextEncoder();
+const lengthOf = str => encoder.encode(str).length;
+const maxFiles = 3000, maxBytes = 512 * 1024 * 1024;
+
+function checkItem(item, count, bytes) {
+  if (count > maxFiles || bytes > maxBytes || item.path.length > 4096) throw Error('limit');
+  if (/^(?:[a-z]:\/)|\0/i.test(item.path) ||
+      item.path.split('/').some(p => !p || p === '.' || p === '..')) throw Error('invalid');
+}
+function validate(items) {
+  if (!items.length) throw Error('empty');
+  let bytes = 0;
+  items.forEach((item,i) => checkItem(item, i + 1, bytes += item.file.size));
+  return bytes;
+}
+
+// A directory reader may return several non-empty pages.
+async function readEntries(entries, progress) {
+  const items = [];
+  let bytes = 0;
+  async function visit(entry, prefix, rootIndex) {
+    progress(items.length);
+    if (!entry || !entry.name || entry.name.includes('/')) throw Error('invalid');
+    const path = prefix + entry.name;
+    if (path.length > 4096) throw Error('limit');
+    if (entry.kind === 'file' || entry.isFile) {
+      const file = entry.kind === 'file' ? await entry.getFile()
+        : await new Promise((ok, fail) => entry.file(ok, fail));
+      const item = {path, file, rootIndex};
+      checkItem(item, items.length + 1, bytes += file.size);
+      items.push(item);
+    } else if (entry.kind === 'directory') {
+      for await (const child of entry.values()) await visit(child, path + '/', rootIndex);
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      while (true) {
+        const page = await new Promise((ok, fail) => reader.readEntries(ok, fail));
+        if (!page.length) break;
+        for (const child of page) await visit(child, path + '/', rootIndex);
+      }
+    } else throw Error('invalid');
+  }
+  for (const [i,entry] of entries.entries()) await visit(entry, '', i + 1);
+  validate(items);
+  return items;
+}
+
+const device = /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|(?:com|lpt)[0-9¹²³]) *(?:\.|$)/i;
+const fold = name => name.normalize('NFC').toLowerCase().toUpperCase().normalize('NFC');
+function clean(text, issues) {
+  let s = text.normalize('NFC')
+    .replace(/[\x00-\x1f\x7f-\x9f<>:"/\\|?*\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '_')
+    .replace(/[ .]+$/g,'') || '_';
+  if (s !== text) issues.add('unsafe');
+  if (device.test(s)) {
+    issues.add('reserved');
+    s = '_' + s;
+  }
+  return s;
+}
+function fitName(name, suffix, issues) {
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 && lengthOf(name.slice(dot)) <= 64 ? name.slice(dot) : '';
+  let stem = name.slice(0, name.length - ext.length);
+  const room = 180 - lengthOf(suffix + ext);
+  if (lengthOf(stem) > room) {
+    issues.add('shortened');
+    const points = Array.from(stem);
+    let head = '', tail = '', bytes = 1;
+    for (const ch of points) {
+      const len = lengthOf(ch);
+      if (bytes + len > room / 2) break;
+      head += ch;
+      bytes += len;
+    }
+    for (const ch of points.reverse()) {
+      const len = lengthOf(ch);
+      if (bytes + len > room) break;
+      tail = ch + tail;
+      bytes += len;
+    }
+    stem = head + '~' + tail;
+  }
+  return clean(stem + suffix + ext, issues);
+}
+function plan(items, depth, sep) {
+  validate(items);
+  const rows = items.slice().sort((a,b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+    .map(({path, file, rootIndex=1}) => {
+      const issues = new Set();
+      const parts = path.split('/');
+      const original = parts.pop();
+      if (!parts.length) issues.add('root');
+      else if (depth > parts.length) issues.add('shallow');
+      const active = parts.slice(-depth);
+      const prefix = active.length ? active.map(p => clean(p,issues)).join(sep) + sep : '';
+      const base = clean(prefix + clean(original,issues), issues);
+      if (path.length >= 240 || lengthOf(path) >= 240) issues.add('longPath');
+      const output = fitName(base, '', issues);
+      return {path, file, rootIndex, original, parts, active, prefix, base, output, issues};
+    });
+
+  // Reserve every first choice before assigning suffixes to later collisions.
+  const taken = new Set(rows.map(row => fold(row.output)));
+  const first = new Map();
+  for (const row of rows) {
+    const key = fold(row.output);
+    const group = first.get(key);
+    row.suffix = '';
+    if (group) {
+      row.issues.add(group.name === row.output ? 'duplicate' : 'case');
+      do {
+        row.suffix = ' (' + (++group.last) + ')';
+        row.output = fitName(row.base, row.suffix, row.issues);
+      } while (taken.has(fold(row.output)));
+      taken.add(fold(row.output));
+    } else first.set(key, {name:row.output, last:1});
+    row.issues = [...row.issues];
+  }
+  return rows;
+}
+
+const crcTable = Uint32Array.from({length:256}, (_,v) => {
+  for (let i = 0; i < 8; i++) v = v & 1 ? (v >>> 1) ^ 0xedb88320 : v >>> 1;
+  return v;
+});
+function checksum(bytes) {
+  let n = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) n = (n >>> 8) ^ crcTable[(n ^ bytes[i]) & 255];
+  return ~n >>> 0;
+}
+function csvCell(str) {
+  // Guard spreadsheet formula prefixes. The JSON table preserves exact strings.
+  if (/^[\s\u200b-\u200f\ufeff]*[=+\-@＝＋－＠]|^[\t\r\n]/u.test(str)) str = "'" + str;
+  return '"' + str.replace(/"/g,'""') + '"';
+}
+function reports(rows, language) {
+  const records = rows.map(r => ({path:r.path, output:r.output, bytes:r.file.size, rootIndex:r.rootIndex}));
+  const labels = language === 'zh-CN' ? ['原始路径','副本文件名','字节数','导入序号'] : ['Original path','Copy name','Bytes','Input number'];
+  const csv = [labels.join(','), ...records.map(r => [csvCell(r.path), csvCell(r.output), r.bytes, r.rootIndex].join(','))];
+  return [['sources.csv', '\ufeff' + csv.join('\r\n') + '\r\n'],
+          ['sources.json', JSON.stringify(records, null, 2)]];
+}
+
+// ZIP32, UTF-8 filenames, store method. Build the directory only after every read succeeds.
+async function archive(rows, language, progress) {
+  validate(rows);
+  const body = [], index = [];
+  let offset = 0, indexSize = 0;
+  function add(name, bytes, modified) {
+    const utf = encoder.encode(name);
+    const local = new Uint8Array(30 + utf.length);
+    const header = new DataView(local.buffer);
+    const d = new Date(modified);
+    const valid = d.getFullYear() >= 1980 && d.getFullYear() <= 2107;
+    header.setUint32(0,0x04034b50,true);
+    header.setUint16(4,20,true);
+    header.setUint16(6,0x800,true);
+    header.setUint16(10,valid ? d.getHours()<<11 | d.getMinutes()<<5 | d.getSeconds()>>1 : 0,true);
+    header.setUint16(12,valid ? (d.getFullYear()-1980)<<9 | (d.getMonth()+1)<<5 | d.getDate() : 33,true);
+    header.setUint32(14,checksum(bytes),true);
+    header.setUint32(18,bytes.length,true);
+    header.setUint32(22,bytes.length,true);
+    header.setUint16(26,utf.length,true);
+    local.set(utf,30);
+    const entry = new Uint8Array(46 + utf.length);
+    const central = new DataView(entry.buffer);
+    central.setUint32(0,0x02014b50,true);
+    central.setUint16(4,20,true);
+    entry.set(local.subarray(4,30),6);
+    central.setUint32(42,offset,true);
+    entry.set(utf,46);
+    index.push(entry);
+    indexSize += entry.length;
+    body.push(local,bytes);
+    offset += local.length + bytes.length;
+  }
+  for (const [i,row] of rows.entries()) {
+    progress(i);
+    const bytes = new Uint8Array(await row.file.arrayBuffer());
+    if (bytes.length !== row.file.size) throw Error('read');
+    add('copies/' + row.output,bytes,row.file.lastModified);
+    if (i % 32 === 0) await new Promise(ok => setTimeout(ok,0));
+  }
+  progress(rows.length);
+  for (const [name, text] of reports(rows,language)) add(name,encoder.encode(text),Date.now());
+  const end = new Uint8Array(22);
+  const footer = new DataView(end.buffer);
+  footer.setUint32(0,0x06054b50,true);
+  footer.setUint16(8,index.length,true);
+  footer.setUint16(10,index.length,true);
+  footer.setUint32(12,indexSize,true);
+  footer.setUint32(16,offset,true);
+  return new Blob([...body,...index,end],{type:'application/zip'});
+}
+</script>
+<style>
+:root{
+  color-scheme:light;--ink:#15353f;--sub:#516975;--line:#dce7e8;--teal:#046f66;--deep:#045551;
+  --gold:#975006;--mint:#e1f5ef;--paper:#fff;--pad:clamp(18px,2vw,34px);
+  --gut:clamp(12px,3.4vh,42px);font:15px/1.45 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;
+  color:var(--ink);font-variant-numeric:tabular-nums;caret-color:var(--teal);scrollbar-color:#9cbdbb transparent;
+}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;padding:var(--gut) clamp(14px,4.7vw,88px);background:
+ radial-gradient(ellipse at 0% 28%,#a8e3d8,transparent 50%),
+ radial-gradient(ellipse at 100% 100%,#91cfcf,transparent 54%),
+ linear-gradient(115deg,#d0e3ee,#e9f4ef 49%,#c4deeb);background-attachment:fixed}
+::selection{color:#053834;background:#a7ead9}
+[hidden]{display:none!important}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button{border:1px solid transparent;padding:0 11px;min-height:36px;display:inline-flex;justify-content:center;align-items:center;gap:7px;border-radius:8px;font-size:14px;font-weight:600;background:transparent;white-space:nowrap}
+button:disabled{cursor:default;opacity:.45}
+button:hover:enabled{background:#dfeeeedb;color:var(--deep)}
+button:active:enabled{transform:translateY(1px)}
+:focus-visible{outline:3px solid #1267a1;outline-offset:2px}
+svg{display:block}
+.i{display:inline-block;flex-shrink:0;width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
+.big{width:21px;height:21px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(22px,2vw,28px);line-height:1.25;letter-spacing:-.035em;font-weight:660}
+h2{font-size:18px;line-height:1.4;letter-spacing:-.018em}
+:lang(zh-CN):is(h1,h2){letter-spacing:0}
+small,.small{font-size:13px;color:var(--sub)}
+.flex{display:flex;align-items:center;gap:10px}
+.spread{justify-content:space-between}
+.wrap{flex-wrap:wrap}
+.primary{font-size:15px;color:white;background:linear-gradient(#078476,#007468);min-height:43px;padding:0 20px;box-shadow:0 3px 7px #00655c24,inset 0 1px #ffffff29;border-color:#056f65}
+.primary:hover:enabled{background:#005e58;color:white}
+.line{border-color:#c7dadb;background:#ffffffba;box-shadow:0 1px 2px #31565309}
+.water{position:fixed;inset:0;z-index:-1;width:100%;height:100%;pointer-events:none}
+.window{max-width:1440px;margin:auto;border-radius:22px;background:#faffffeb;overflow:clip;box-shadow:0 32px 74px -21px #204c5652,0 6px 20px #254e5617,inset 0 0 0 1px #fff;display:flex;flex-direction:column;min-height:calc(100vh - 2 * var(--gut))}
+header{min-height:74px;padding:12px var(--pad);border-bottom:1px solid #cadfdf;background:linear-gradient(112deg,#ffffffc9,#f0faf8c2 60%,#f5fbffd9)}
+.brand{gap:11px;font-size:21px;letter-spacing:-.035em;font-weight:700}
+.brand>svg{width:40px;height:40px;filter:drop-shadow(0 2px 2px #0d4f5033)}
+.offline{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:550;letter-spacing:0;color:#33635f;border-left:1px solid #c7d8d6;padding-left:18px;margin-left:8px}
+.language,.segment{background:#e6eeee;border:1px solid #d7e5e5;padding:3px;border-radius:10px;display:flex;gap:2px}
+.language button,.segment button{min-height:30px;border-radius:7px;color:var(--sub);font-size:13px}
+.language button[aria-pressed=true],.segment button[aria-pressed=true]{background:white;box-shadow:0 1px 4px #132d3521;color:var(--deep)}
+.layout{flex:1;display:grid;grid-template-columns:clamp(282px,24vw,344px) minmax(0,1fr)}
+aside{background:linear-gradient(150deg,#e8f6f5 5%,#f5fafb 60%,#e8f4f4);border-right:1px solid #d5e5e5;padding:var(--pad);display:flex;flex-direction:column;gap:23px;min-width:0}
+#drop{position:relative;isolation:isolate;overflow:hidden;border:1px dashed #77aaa6;padding:10px 12px 18px;display:flex;flex-direction:column;align-items:center;border-radius:16px;background:radial-gradient(ellipse at 50% 14%,#fafffef5,#dcf4ee 70%,#d7eeec);gap:8px}
+#drop p{font-size:13px;color:#35655e;text-align:center}
+.folderArt{width:100%;height:clamp(98px,13vh,136px)}
+#choose{min-height:40px}
+#drop .primary{width:min(100%,205px)}
+#drop::before{content:"";position:absolute;inset:0;z-index:-1;background-image:radial-gradient(#518a852b .8px,transparent 1px);background-size:12px 12px;mask-image:linear-gradient(black,transparent 81%)}
+#drag{inset:12px;border:3px dashed var(--teal);border-radius:18px;display:grid;place-items:center;position:fixed;z-index:5;background:#f0fffaed;pointer-events:none;font-size:24px;color:var(--teal);font-weight:650}
+.rules{display:grid;gap:16px}
+.titleIcon{color:var(--teal)}
+.label,legend{display:block;font-size:14px;font-weight:600;margin-bottom:8px;padding:0}
+fieldset{padding:0;margin:0;border:none;min-width:0}
+.segment button{flex:1;font-size:15px;min-height:34px}
+.segment button[aria-pressed=true]{color:var(--teal);box-shadow:0 1px 3px #15353f1f,inset 0 0 0 1px #8acbc0}
+.select{position:relative}
+select{width:100%;min-height:41px;padding:0 35px 0 13px;border-radius:9px;border:1px solid #c7dada;background:#fffffff2;appearance:none;font-size:14px;box-shadow:0 1px 3px #213f4508}
+.select .i{position:absolute;right:13px;top:12px;pointer-events:none}
+.example{border-top:1px solid #d6e5e6;padding-top:18px;display:grid;gap:11px;font-size:14px}
+.example h3{font-size:14px;font-weight:650}
+#tree{font-size:13px;line-height:1.4;display:grid;gap:6px}
+#tree .branch{gap:7px;position:relative;max-width:100%;min-width:0}
+.branch:not(:first-child)::before{content:'';position:absolute;top:-8px;left:-16px;width:10px;height:17px;border-left:1.5px solid #92b8b4;border-bottom:1.5px solid #92b8b4;border-radius:0 0 0 4px}
+.branch .i{color:#79919b}
+.branch.active{font-weight:650;color:var(--teal)}
+.branch.active .i{fill:#8bdfcb;stroke:#027e70}
+#result{background:#d8f0e9;border-radius:8px;display:flex;gap:8px;align-items:center;color:var(--deep);padding:10px 12px;font-weight:600;font-size:14px}
+#tree,#result,.branch{min-width:0}
+.example{grid-template-columns:minmax(0,1fr)}
+.clip{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+aside .limits{margin-top:auto;line-height:1.6;color:var(--sub);font-size:12px}
+main{display:flex;flex-direction:column;background:var(--paper);min-width:0;border-radius:0 0 22px 0}
+.head{padding:var(--pad) var(--pad) 20px}
+#badge{background:#e8effb;color:#305c94;font-size:12px;line-height:24px;font-weight:600;letter-spacing:.01em;padding:0 9px;border-radius:7px}
+#badge.real{color:var(--deep);background:var(--mint);max-width:190px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.actions{gap:3px}
+.actions button{color:var(--sub)}
+.head p{font-size:14px;color:var(--sub);margin-top:5px}
+.filters{padding:0 var(--pad) 14px;gap:12px}
+.tabs{gap:4px}
+.tabs button{gap:9px;padding:0 12px;color:var(--sub)}
+.tabs span+span{font-size:12px;font-weight:650;border-radius:6px;padding:1px 6px;background:#e9eff0}
+.tabs button[aria-pressed=true]{background:var(--mint);color:var(--deep)}
+.tabs button[aria-pressed=true] span+span{background:white}
+.tabs #issues.has span+span{color:#814703;background:#ffebcc}
+.find{flex:1;max-width:262px;min-width:150px;position:relative}
+.find .i{position:absolute;top:10px;left:12px;color:#607981;pointer-events:none}
+input[type=search]{width:100%;height:38px;border:1px solid #d4e0e1;border-radius:9px;background:#f7fafa;padding:0 10px 0 38px;font-size:14px}
+input::placeholder{color:#59727a}
+.sheet{overflow:auto;flex:1;min-height:260px;max-height:max(328px,calc(100vh - 384px));scrollbar-width:thin}
+table{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed;text-align:left;font-size:14px}
+th{font-size:12px;color:#516872;font-weight:600;position:sticky;top:0;z-index:1;background:#f3f7f7;padding:10px 5px;border-block:1px solid var(--line)}
+td{height:clamp(58px,7vh,78px);padding:8px 5px;border-bottom:1px solid #e7eeee}
+td:first-child,th:first-child{width:36%;padding-left:var(--pad)}
+td:nth-child(2),th:nth-child(2){width:5%;text-align:center;color:#7e989e;padding-inline:0}
+td:nth-child(3){padding-right:13px}
+td:nth-child(4),th:nth-child(4){width:clamp(112px,10vw,138px)}
+td:last-child,th:last-child{width:calc(22px + var(--pad));padding:0 var(--pad) 0 0}
+tr:has(td){cursor:pointer}
+tr:hover td,tr:focus-within td{background:#f1faf8}
+tr:hover .more{color:var(--teal)}
+.source{min-width:0;gap:12px}
+.source strong{font-weight:600}
+.source small{font-size:12px;color:#56707a;margin-top:2px}
+.source>div{min-width:0}
+.doc{width:30px;flex-shrink:0}
+.new{font-weight:550;unicode-bidi:isolate}
+.prefix{color:#007468;font-weight:650}
+mark{color:#904a00;background:#ffebce;border-radius:4px;font-weight:650}
+.status{font-weight:550;color:#426662;font-size:13px;gap:7px}
+.status .i{width:16px;height:16px;color:#0b8874;stroke-width:2}
+.warn,.warn .i{color:var(--gold)}
+.more{padding:0;width:30px;min-height:32px;color:#688189}
+#blank{padding:46px 24px;text-align:center}
+#blank p{color:var(--sub);font-size:14px;margin:8px 0 18px}
+#pages{padding:6px var(--pad);font-size:13px;color:var(--sub)}
+#pages button{padding:0;width:32px;min-height:30px}
+#message{padding:11px var(--pad);font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;color:#005852;background:#e1f5ef}
+#message[data-kind=error]{color:#8c3216;background:#fff0e9}
+#message button{padding:0 5px;min-height:30px}
+footer{padding:18px var(--pad);border-top:1px solid var(--line);background:#f8fbfa;margin-top:auto}
+#total{font-size:15px;font-weight:650}
+#detail{font-size:13px;color:var(--sub);margin-top:4px}
+#export{min-height:46px;min-width:166px}
+dialog{width:min(530px,90vw);color:var(--ink);padding:26px 28px;border:0;border-radius:18px;box-shadow:0 20px 64px #12323945}
+dialog::backdrop{background:#10333d55;backdrop-filter:blur(3px)}
+dialog h2{font-size:21px}
+dialog button{padding:0;width:36px}
+#dialogBody{font-size:14px;overflow-wrap:anywhere}
+#dialogBody h3{font-size:14px;margin:17px 0 4px}
+#dialogBody p{color:#465f6b;line-height:1.62;white-space:pre-wrap}
+#dialogBody bdi{display:block;background:#eff6f6;padding:10px;border-radius:8px;white-space:pre-wrap}
+#dialogBody ul{margin:10px 0 0;padding-left:20px;color:var(--gold)}
+#dialogBody li+li{margin-top:6px}
+@media(min-width:1150px) and (min-height:980px){
+ .sheet{max-height:calc(100vh - 420px)}
+ aside{gap:32px}
+ .rules{gap:22px}
+}
+@media(max-width:1190px){
+ body{padding:16px}
+ .window{min-height:calc(100vh - 32px)}
+ :root{--pad:20px}
+ .layout{grid-template-columns:266px minmax(0,1fr)}
+ .source{gap:8px}
+ .actions button{padding-inline:8px}
+ .head .flex{gap:6px}
+}
+@media(max-height:909px){
+ :root{--gut:12px;--pad:20px}
+ header{min-height:62px;padding-block:10px}
+ .folderArt{height:90px}
+ aside{gap:16px}
+ .rules,.example{gap:11px}
+ .example{padding-top:12px}
+ .head{padding-block:16px}
+ .filters{padding-bottom:12px}
+ #drop{gap:5px;padding-block:5px 12px}
+ footer{padding-block:14px}
+ .sheet{max-height:max(328px,calc(100vh - 324px))}
+ td{height:55px;padding-block:6px}
+ .limits{line-height:1.35}
+}
+@media(max-width:1020px){
+ .offline{display:none}
+ .layout{grid-template-columns:235px minmax(0,1fr)}
+ :root{--pad:16px}
+ .head{padding-block:14px}
+ .source .doc{display:none}
+ .segment button{padding-inline:6px}
+ #export{min-width:0;padding-inline:14px}
+ td:nth-child(4),th:nth-child(4){width:104px}
+ .tabs button{padding-inline:8px}
+}
+@media(max-width:910px){
+ .layout{display:flex;flex-direction:column}
+ aside{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:center;border-bottom:1px solid var(--line);border-right:0}
+ aside .limits,.example{display:none}
+ .rules{gap:10px}
+ .window{min-height:0}
+ .sheet{max-height:none}
+ footer{position:sticky;bottom:0;flex-wrap:wrap}
+ td{height:58px}
+}
+@media(max-width:680px){
+ body{padding:6px}
+ .window{border-radius:12px}
+ .brand{font-size:17px}
+ .brand>svg{width:32px;height:32px}
+ header{gap:6px}
+ .language button{padding:0 6px}
+ .tools{gap:4px}
+ .sheet table{min-width:560px}
+ .filters{flex-wrap:wrap}
+ .find{max-width:none}
+}
+@media(min-width:911px){
+ body{padding-block:var(--gut)}
+ .window{height:calc(100vh - 2 * var(--gut));min-height:690px}
+ .layout{min-height:0;grid-template-rows:minmax(0,1fr)}
+ aside{overflow:auto;scrollbar-width:thin}
+ main{min-height:0}
+ .sheet{container-type:size;min-height:152px;max-height:none}
+ td{height:clamp(48px,calc((100cqh - 41px) / 8),82px);padding-block:4px}
+ #pages{border-top:1px solid var(--line);padding-block:5px}
+ #sheet:focus-visible{outline-offset:-3px}
+ .source small{font-size:12.5px;margin-top:1px}
+ th{font-size:13px}
+}
+@media(min-width:911px) and (max-height:790px){
+ aside{gap:14px}
+ .folderArt{height:78px}
+ .head{padding-block:13px}
+ .example{gap:8px}
+}
+@media(prefers-reduced-motion:no-preference){
+ button{transition:background-color .14s,box-shadow .16s}
+ #drop:hover .folderArt{transform:translateY(-3px)}
+ .folderArt{transition:transform .22s ease-out}
+}
+</style>
+</head>
+<body>
+<svg class="water" aria-hidden="true" viewBox="0 0 1440 900" preserveAspectRatio="none" fill="none" stroke="#fff" stroke-opacity=".49">
+<defs><path id="wave" d="M-90 175Q55 245 113 111T300 -50M1160 970Q1200 795 1375 740T1520 521"/></defs>
+<use href="#wave" x="-70" y="-70"/><use href="#wave" x="-63" y="-63"/><use href="#wave" x="-56" y="-56"/><use href="#wave" x="-49" y="-49"/><use href="#wave" x="-42" y="-42"/><use href="#wave" x="-35" y="-35"/><use href="#wave" x="-28" y="-28"/><use href="#wave" x="-21" y="-21"/><use href="#wave" x="-14" y="-14"/><use href="#wave" x="-7" y="-7"/><use href="#wave" x="0" y="0"/><use href="#wave" x="7" y="7"/><use href="#wave" x="14" y="14"/><use href="#wave" x="21" y="21"/><use href="#wave" x="28" y="28"/><use href="#wave" x="35" y="35"/><use href="#wave" x="42" y="42"/><use href="#wave" x="49" y="49"/><use href="#wave" x="56" y="56"/><use href="#wave" x="63" y="63"/><use href="#wave" x="70" y="70"/>
+</svg>
+<div class="window">
+<header class="flex spread wrap">
+ <div class="brand flex">
+  <svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="jade" x2=".8" y2="1">
+      <stop stop-color="#13b99e"/><stop offset="1" stop-color="#026269"/>
+    </linearGradient>
+    <linearGradient id="ice" x1="0" x2=".35" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#acf4df"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="17" fill="url(#jade)"/>
+  <path fill="#004f58" d="M11 21q0-4 4-4h11l6 6h17q4 0 4 4v20q0 4-4 4H15q-4 0-4-4z"/>
+  <path fill="#61e5c8" d="M10 18q0-4 4-4h12l6 6h17q4 0 4 4v19H10z"/>
+  <path d="M18 22h27v17H18z" fill="white" transform="rotate(-8 32 31)"/>
+  <path d="M10 31q0-4 4-4h36q5 0 4 5l-3 14q-.5 4-5 4H16q-4 0-4-4z" fill="url(#ice)"/>
+  <path d="M20 35v7h10m5 0h7" stroke="#007970" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+  <span>LXParentStamp</span>
+  <span class="offline"><span data-icon="shield"></span><span data-t="offline"></span></span>
+ </div>
+ <div class="tools flex wrap">
+  <button id="help"><span data-icon="help"></span><span data-t="help"></span></button>
+  <div class="language" role="group" data-label="language">
+   <button id="en" lang="en">English</button><button id="zh" lang="zh-CN">简体中文</button>
+  </div>
+ </div>
+</header>
+<div class="layout">
+<aside data-label="naming">
+ <div id="drop">
+  <svg class="folderArt" viewBox="0 0 252 138" aria-hidden="true">
+   <defs>
+    <linearGradient id="back" x2=".95" y2=".4"><stop stop-color="#2078ad"/><stop offset="1" stop-color="#164d83"/></linearGradient>
+    <linearGradient id="middle" x1=".05" y1=".12" x2=".93" y2=".55"><stop stop-color="#49c9c9"/><stop offset=".64" stop-color="#008790"/><stop offset="1" stop-color="#006473"/></linearGradient>
+    <linearGradient id="face" x1=".2" y1="0" x2=".55" y2="1"><stop stop-color="#52dfbc"/><stop offset=".38" stop-color="#12bca1"/><stop offset="1" stop-color="#00867c"/></linearGradient>
+    <linearGradient id="paper" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#c8e7e9"/></linearGradient>
+    <radialGradient id="shade"><stop stop-color="#075456" stop-opacity=".33"/><stop offset="1" stop-color="#075456" stop-opacity="0"/></radialGradient>
+    <path id="folder" d="M0 10Q0 0 10 0H42Q47 0 50 4L57 12H121Q131 12 131 22V78Q131 87 121 87H10Q0 87 0 77Z"/>
+   </defs>
+   <ellipse cx="129" cy="121" rx="99" ry="14" fill="url(#shade)"/>
+   <g transform="translate(43 32) rotate(-10)">
+    <use href="#folder" fill="url(#back)"/>
+    <path d="M10 10H36" fill="none" stroke="#8bcdf1" stroke-width="3" stroke-linecap="round"/>
+   </g>
+   <g transform="translate(55 32) rotate(-3)">
+    <use href="#folder" fill="url(#middle)" stroke="#70e1dd"/>
+    <path d="M10 10H40" fill="none" stroke="#b6f6ec" stroke-width="3" stroke-linecap="round"/>
+    <rect x="12" y="21" width="105" height="58" rx="6" fill="#04616e" opacity=".5"/>
+   </g>
+   <g transform="translate(86 18) rotate(6 49 39)">
+    <path d="M5 0H77L97 19V68Q97 74 91 74H5Q0 74 0 69V5Q0 0 5 0" fill="url(#paper)" stroke="#bedde1"/>
+    <path d="M77 0V15Q77 20 82 20H97" fill="#a9d7db"/>
+    <path d="M15 14H48M15 24H67M15 34H55" stroke="#9bcacb" stroke-width="4" stroke-linecap="round"/>
+   </g>
+   <g transform="translate(0 2)">
+    <path d="M63 69Q61 59 72 59H193Q204 59 201 70L190 112Q188 121 179 121H82Q73 121 72 112Z" fill="#006461"/>
+    <path d="M63 66Q61 56 72 56H193Q204 56 201 67L190 109Q188 118 179 118H82Q73 118 72 109Z" fill="url(#face)" stroke="#7ae4c9"/>
+    <path d="M67 58H195" stroke="white" stroke-opacity=".74" stroke-width="2" stroke-linecap="round"/>
+    <path d="M115 78V94H133M142 94H150" fill="none" stroke="#00766c" stroke-width="7" opacity=".5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M115 77V93H133M142 93H150" fill="none" stroke="#e6fff5" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+   </g>
+   <path d="M32 68v14M25 75h14M216 36v10M211 41h10" stroke="#4bafa1" stroke-width="2" stroke-linecap="round"/>
+   <circle cx="204" cy="97" r="4" stroke="#55b8ad" stroke-width="2" fill="none"/>
+  </svg>
+  <input id="picker" type="file" webkitdirectory multiple hidden>
+  <button class="primary" id="choose"><span data-icon="open"></span><span data-t="choose"></span></button>
+  <p data-t="orDrop"></p>
+ </div>
+ <div class="rules">
+  <h2 class="flex"><span class="titleIcon" data-icon="sliders"></span><span data-t="naming"></span></h2>
+  <fieldset>
+   <legend class="label" data-t="depth"></legend>
+   <div class="segment">
+    <button data-depth="1">1</button><button data-depth="2">2</button>
+    <button data-depth="3">3</button><button data-depth="0" data-t="every"></button>
+   </div>
+  </fieldset>
+  <div>
+   <label for="separator" class="label" data-t="separator"></label>
+   <div class="select"><select id="separator"><option value="_" data-t="underscore"></option><option value="-" data-t="hyphen"></option><option value=" " data-t="space"></option><option value=" - " data-t="spaced"></option></select><span data-icon="down"></span></div>
+  </div>
+ </div>
+ <div class="example" id="example">
+  <h3 data-t="example"></h3>
+  <div id="tree"></div>
+  <div id="result"></div>
+ </div>
+ <p class="limits" data-t="limits"></p>
+</aside>
+<main>
+ <div class="head">
+  <div class="flex spread wrap">
+   <div class="flex wrap"><h1 data-t="preview"></h1><span id="badge"></span></div>
+   <div class="actions flex wrap">
+    <button id="sample"><span data-icon="sample"></span><span data-t="load"></span></button>
+    <button id="undo"><span data-icon="undo"></span><span data-t="undo"></span></button>
+    <button id="clear"><span data-icon="clear"></span><span data-t="clear"></span></button>
+   </div>
+  </div>
+  <p id="intro"></p>
+ </div>
+ <div class="filters flex spread wrap">
+  <div class="tabs flex wrap" role="group" data-label="filter">
+   <button id="all"><span data-t="files"></span><span id="count"></span></button>
+   <button id="issues"><span data-t="adjustments"></span><span id="warnCount"></span></button>
+  </div>
+  <div class="find"><span data-icon="search"></span><input type="search" id="search" data-label="search" autocomplete="off" spellcheck="false"></div>
+ </div>
+ <div class="sheet" id="sheet" role="region" data-label="preview" tabindex="0">
+  <table id="grid" data-label="preview">
+   <thead><tr><th scope="col" data-t="original"></th><th></th><th scope="col" data-t="newName"></th><th scope="col" data-t="status"></th><th></th></tr></thead>
+   <tbody id="rows"></tbody>
+  </table>
+  <div id="blank" hidden><h2></h2><p></p><button class="line" id="recover"></button></div>
+ </div>
+ <div id="pages" class="flex spread">
+  <span id="range" aria-live="polite"></span>
+  <div id="pager" class="flex"><button id="prev" data-label="prev"><span data-icon="left"></span></button><span id="page"></span><button id="next" data-label="next"><span data-icon="right"></span></button></div>
+ </div>
+ <div id="message" role="status" hidden><span></span><button id="dismiss"></button></div>
+ <footer class="flex spread">
+  <div><p id="total"></p><p id="detail"></p></div>
+  <button class="primary" id="export"><span data-icon="download"></span><span data-t="export"></span></button>
+ </footer>
+</main>
+</div>
+</div>
+<div id="drag" data-t="drag" hidden></div>
+<dialog aria-labelledby="dialogTitle">
+ <div class="flex spread"><h2 id="dialogTitle"></h2><button id="close" data-label="close"><span data-icon="close"></span></button></div>
+ <div id="dialogBody"></div>
+</dialog>
+<script type="application/json" id="messages">
+{
+  "en": {
+    "offline": "Works offline",
+    "help": "Help",
+    "language": "Language",
+    "naming": "Naming rules",
+    "choose": "Choose folder",
+    "orDrop": "or drop folders here",
+    "drag": "Drop to preview a new batch",
+    "depth": "Parent folder levels",
+    "every": "All",
+    "separator": "Separator",
+    "underscore": "Underscore  ( _ )",
+    "hyphen": "Hyphen  ( - )",
+    "space": "Space",
+    "spaced": "Spaced hyphen  ( A - B )",
+    "example": "How the prefix works",
+    "limits": "Up to 3,000 files · 512 MiB per batch",
+    "preview": "Rename preview",
+    "demo": "Sample files",
+    "load": "Load sample",
+    "undo": "Undo",
+    "clear": "Clear",
+    "intro": "Add folder names to copies. Your originals stay untouched.",
+    "introSample": "Try different prefixes, or choose a folder to replace this sample.",
+    "filter": "Filter preview",
+    "files": "All files",
+    "adjustments": "Needs review",
+    "search": "Search names or paths",
+    "original": "Original file",
+    "newName": "New filename",
+    "status": "Status",
+    "prev": "Previous page",
+    "next": "Next page",
+    "export": "Export ZIP",
+    "close": "Close",
+    "cancel": "Cancel",
+    "ready": "Ready",
+    "case": "Case clash",
+    "duplicate": "Numbered",
+    "longPath": "Long path",
+    "unsafe": "Cleaned",
+    "reserved": "Reserved",
+    "shortened": "Shortened",
+    "root": "No parent",
+    "shallow": "Fewer levels",
+    "cleanCase": "Another copy differs only by letter case or equivalent characters. A number keeps both files.",
+    "cleanDuplicate": "Another file would have this name. The new number skips names already in use.",
+    "cleanLongPath": "The original relative path is long. Extract to a short, empty folder to avoid system path limits.",
+    "cleanUnsafe": "Unsafe characters, trailing dots or spaces, or Unicode spelling were adjusted for portability.",
+    "cleanReserved": "A reserved Windows name was prefixed with an underscore.",
+    "cleanShortened": "The copy name exceeded 180 UTF-8 bytes. A tilde marks the omitted middle.",
+    "cleanRoot": "No folder information was available. The copy has no folder prefix.",
+    "cleanShallow": "The path has fewer folders than requested. All available levels are used.",
+    "paths": "File details",
+    "sourcePath": "Original relative path",
+    "copyPath": "Path inside ZIP",
+    "why": "What changed",
+    "whyReady": "The prefix fits and this name is unique in the batch.",
+    "read": "Could not read every file. Nothing was exported. Check access and choose the folder again.",
+    "empty": "This folder has no readable files. Choose another folder.",
+    "limit": "Batch too large. Choose up to 3,000 files and 512 MiB, with relative paths up to 4,096 characters.",
+    "invalid": "An entry has an invalid path. Choose a different folder or check the file names.",
+    "reading": "Reading folder · {n} files found",
+    "packing": "Creating ZIP · {n} of {total}",
+    "stopped": "Cancelled. The current preview is unchanged.",
+    "done": "ZIP sent to your browser. Check Downloads and extract to a new, empty folder.",
+    "restored": "Previous preview restored.",
+    "cleared": "Preview cleared. Your originals are unchanged.",
+    "noBatch": "Choose a folder to begin",
+    "noBatchText": "You can also try the sample or undo a clear.",
+    "noMatch": "No matching files",
+    "noMatchText": "Change your search or show all files.",
+    "reset": "Show all files",
+    "range": "{start}–{end} of {matches}",
+    "total": "{n} copies · {size}",
+    "one": "1 copy · {size}",
+    "detail": "Originals stay unchanged · Includes CSV and JSON source tables",
+    "filtered": "Export includes all files, even those hidden by filters.",
+    "noExport": "No files to export",
+    "sampleExport": "Sample ZIP · Includes CSV and JSON source tables",
+    "guide": "How to use LXParentStamp",
+    "step1": "Choose a folder",
+    "help1": "Drop one or more folders, or use Choose folder. The browser may ask to upload files. This page only reads them on your device. A new batch replaces the previous one. Undo brings it back.",
+    "step2": "Set the prefix",
+    "help2": "1 uses the nearest folder. 2 includes its parent too. All starts at the selected folder. Open a row to see the full path and how the name was adjusted.",
+    "step3": "Check the copies",
+    "help3": "Export ZIP includes every file shown or filtered out. Open copies/ in a new, empty folder. Avoid overwriting files when saving or extracting. Check your ZIP before moving anything.",
+    "privacy": "Privacy and limits",
+    "help4": "The ZIP contains file data and relative paths in sources.csv and sources.json. Review both before sharing. JSON retains exact names. CSV protects against leading formula symbols. Empty folders are omitted. Only language is stored by this app.",
+    "notice": "Language changes work here, but your browser blocked saving the preference.",
+    "view": "View details for {name}",
+    "many": "Multiple folders",
+    "single": "Individual files",
+    "size": "File size",
+    "inputIndex": "Input number (drop order)",
+    "dismiss": "Dismiss"
+  },
+  "zh-CN": {
+    "offline": "离线运行",
+    "help": "帮助",
+    "language": "界面语言",
+    "naming": "命名规则",
+    "choose": "选择文件夹",
+    "orDrop": "也可将文件夹拖到这里",
+    "drag": "松开以预览新一批文件",
+    "depth": "取几级父目录",
+    "every": "全部",
+    "separator": "分隔符",
+    "underscore": "下划线  ( _ )",
+    "hyphen": "短横线  ( - )",
+    "space": "空格",
+    "spaced": "短横线加空格  ( A - B )",
+    "example": "前缀示例",
+    "limits": "每批最多 3,000 个文件，共 512 MiB",
+    "preview": "命名预览",
+    "demo": "示例文件",
+    "load": "载入示例",
+    "undo": "撤销",
+    "clear": "清空",
+    "intro": "把父目录名加到副本名称前，原文件保持不变。",
+    "introSample": "调整命名规则试试，也可以选择文件夹替换示例。",
+    "filter": "筛选预览",
+    "files": "全部文件",
+    "adjustments": "需核对",
+    "search": "搜索文件名或路径",
+    "original": "原文件",
+    "newName": "副本文件名",
+    "status": "状态",
+    "prev": "上一页",
+    "next": "下一页",
+    "export": "导出 ZIP",
+    "close": "关闭",
+    "cancel": "取消",
+    "ready": "就绪",
+    "case": "大小写冲突",
+    "duplicate": "已编号",
+    "longPath": "路径过长",
+    "unsafe": "字符已调整",
+    "reserved": "保留名称",
+    "shortened": "已缩短",
+    "root": "缺少父目录",
+    "shallow": "层级不足",
+    "cleanCase": "另一份副本仅大小写或等效字符不同，已加编号保留两份。",
+    "cleanDuplicate": "副本重名，已添加编号并跳过本批中已有的名称。",
+    "cleanLongPath": "原始相对路径较长，请解压到路径较短的空文件夹，避免超出系统限制。",
+    "cleanUnsafe": "为兼容不同系统，已调整特殊字符、结尾的点或空格，或规范化 Unicode 写法。",
+    "cleanReserved": "检测到 Windows 保留名称，已在名称前加下划线。",
+    "cleanShortened": "副本名超过 180 个 UTF-8 字节，以 ~ 标出省略的中间部分。",
+    "cleanRoot": "没有可用的目录信息，副本未添加目录前缀。",
+    "cleanShallow": "路径层级不足，已使用全部可用的父目录。",
+    "paths": "文件详情",
+    "sourcePath": "原始相对路径",
+    "copyPath": "ZIP 内的路径",
+    "why": "调整说明",
+    "whyReady": "前缀长度合适，本批中没有其他同名副本。",
+    "read": "部分文件无法读取，未导出任何文件。请检查访问权限后重新选择文件夹。",
+    "empty": "此文件夹没有可读取的文件，请另选文件夹。",
+    "limit": "批次过大。请分批选择，每批最多 3,000 个文件、512 MiB，相对路径不超过 4,096 个字符。",
+    "invalid": "发现无效路径，请核对文件名或另选文件夹。",
+    "reading": "正在读取文件夹，已找到 {n} 个文件",
+    "packing": "正在创建 ZIP，已处理 {n} / {total}",
+    "stopped": "已取消，当前预览保持不变。",
+    "done": "已交给浏览器下载。请查看下载列表，解压到新建的空文件夹。",
+    "restored": "已恢复上一步预览。",
+    "cleared": "已清空预览，原文件保持不变。",
+    "noBatch": "选择文件夹开始",
+    "noBatchText": "也可以试用示例，或撤销刚才的清空操作。",
+    "noMatch": "没有匹配的文件",
+    "noMatchText": "请修改搜索词或显示全部文件。",
+    "reset": "显示全部文件",
+    "range": "第 {start}–{end} 项，共 {matches} 项",
+    "total": "{n} 份副本 · {size}",
+    "one": "1 份副本 · {size}",
+    "detail": "保留原件，附带 CSV 和 JSON 来源表",
+    "filtered": "导出包含全部文件，包括被筛选隐藏的文件。",
+    "noExport": "暂无可导出的文件",
+    "sampleExport": "示例 ZIP，附带 CSV 和 JSON 来源表",
+    "guide": "如何使用 LXParentStamp",
+    "step1": "选择文件夹",
+    "help1": "拖入一个或多个文件夹，或点击“选择文件夹”。浏览器可能提示上传文件，本页只在本机读取。新批次替换当前预览，点“撤销”可以恢复。",
+    "step2": "设置前缀",
+    "help2": "选 1 只取直接父目录，选 2 再加上一级，选“全部”从所选文件夹开始。打开任意一行可查看完整路径和调整原因。",
+    "step3": "核对副本",
+    "help3": "导出 ZIP 会包含整批文件，筛选仅影响预览。请解压到新建的空文件夹，打开 copies/ 查看副本。保存或解压时避免覆盖，移动文件前请核对压缩包。",
+    "privacy": "隐私与限制",
+    "help4": "ZIP 含文件内容，sources.csv 和 sources.json 记录相对路径，分享前请检查。JSON 保留原始名称，CSV 会保护可能触发公式的开头字符。忽略空目录。程序只保存语言偏好。",
+    "notice": "当前语言切换已生效，浏览器禁止保存偏好。",
+    "view": "查看 {name} 的详细信息",
+    "many": "多个文件夹",
+    "single": "单独文件",
+    "size": "文件大小",
+    "inputIndex": "导入序号（按拖入顺序）",
+    "dismiss": "关闭提示"
+  }
+}
+</script>
+<script>
+'use strict';
+const $ = selector => document.querySelector(selector);
+const each = (selector,fn) => document.querySelectorAll(selector).forEach(fn);
+const dictionary = JSON.parse($('#messages').textContent);
+const preference = 'LXParentStamp.language';
+let language = 'en';
+try { if (localStorage.getItem(preference) === 'zh-CN') language='zh-CN'; } catch {}
+function t(key, fields={}) {
+  return dictionary[language][key].replace(/\{(\w+)\}/g, (_,k)=>fields[k]);
+}
+const drawings = {
+  shield:'M12 3L4 6v6q0 6 8 10 8-4 8-10V6z M8 12l3 3 5-6',
+  help:'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0 M9 9a3 3 0 1 1 4 2.8q-1 .4-1 2 M12 17h.01',
+  open:'M3 18V6q0-2 2-2h5l3 3h6q2 0 2 2v2 M3 18l2-6q.4-1 2-1h15l-2 7q-.5 2-2 2H5q-2 0-2-2',
+  sliders:'M3 7h4m4 0h10M3 17h10m4 0h4M7 5h4v4H7zM13 15h4v4h-4z',
+  down:'M6 9l6 6 6-6', sample:'M12 3l10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5',
+  undo:'M9 4L3 10l6 6M3 10h11q7 0 7 6v3',
+  clear:'M3 6h18M9 6V3h6v3M5 6l1 14h12l1-14M10 10v6m4-6v6',
+  search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6',
+  left:'M15 5l-7 7 7 7',right:'M9 5l7 7-7 7',
+  download:'M12 3v12m-5-5 5 5 5-5 M4 15v4q0 2 2 2h12q2 0 2-2v-4',
+  close:'M6 6l12 12M6 18L18 6',
+  arrow:'M3 12h17m-6-6 6 6-6 6',
+  folder:'M3 6q0-2 2-2h5l3 3h6q2 0 2 2v9q0 2-2 2H5q-2 0-2-2Z',
+  page:'M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4',
+  check:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6',
+  warn:'M10 4q2-3 4 0l8 14q1 3-2 3H4q-3 0-2-3Z M12 9v5m0 3h.01'
+};
+function glyph(key) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('class','i');
+  svg.setAttribute('aria-hidden','true');
+  svg.setAttribute('viewBox','0 0 24 24');
+  const path = document.createElementNS(svg.namespaceURI,'path');
+  path.setAttribute('d',drawings[key]);
+  svg.append(path);
+  return svg;
+}
+each('[data-icon]',el=>el.append(glyph(el.dataset.icon)));
+const favicon = document.createElement('link');
+favicon.rel = 'icon';
+favicon.href = 'data:image/svg+xml,' + encodeURIComponent($('.brand svg').outerHTML);
+document.head.append(favicon);
+
+function tag(type, className, text) {
+  const el = document.createElement(type);
+  if (className) el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
+function docIcon(name) {
+  const ext = name.split('.').pop().toLowerCase();
+  const image = ['png','jpg','jpeg','svg','webp','gif','tif','heic'].includes(ext);
+  const sheet = ['csv','tsv','xlsx','xls','ods'].includes(ext);
+  const shade = image ? '#3676be' : sheet ? '#008272' : ext==='pdf' ? '#be4b37' : '#7255af';
+  const lines = image ? 'M8 26l5-6 4 4 3-3 4 5M20 16h.01'
+    : sheet ? 'M9 16h14v11H9zM9 21h14m-8-5v11' : 'M9 16h9M9 21h14M9 26h11';
+  const svg = glyph('page');
+  svg.setAttribute('class','doc');
+  svg.setAttribute('viewBox','0 0 32 38');
+  svg.style.color=shade;
+  svg.innerHTML='<path d="M4 5q0-3 3-3h12l9 9v22q0 3-3 3H7q-3 0-3-3Z" fill="currentColor" fill-opacity=".09" stroke="currentColor" stroke-opacity=".51" stroke-width="1.4"/>'+
+    '<path d="M19 2v6q0 3 3 3h6" fill="currentColor" opacity=".48"/>'+
+    '<path stroke="currentColor" fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.8" d="'+lines+'"/>';
+  return svg;
+}
+function sampleFiles() {
+  const files=[];
+  function add(folder,name,data) {
+    files.push({path:'Fieldwork/'+folder+'/'+name,file:new File([data],name,{lastModified:Date.UTC(2025,4,20,12)})});
+  }
+  for (const side of ['North','South']) {
+    const dir=side+'/May';
+    const north=side==='North';
+    add(dir,'Coast.svg','<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 70"><rect width="120" height="70" fill="#cff1ed"/><path d="'+
+        (north?'M0 45Q35 20 60 35T120 18V70H0Z':'M0 30Q40 55 60 37T120 44V70H0Z')+'" fill="#22859a"/></svg>');
+    add(dir,'Notes.txt',north ? 'North shore. Low tide, clear view of the rocks.' : 'South shore. Light wind and a slow tide.');
+    add(dir,north?'Survey.csv':'survey.csv','station,depth_m\r\n'+side+','+(north?'3.5':'1.8')+'\r\n');
+  }
+  add('West/June','Log.md','# West shore\n\nFollow the inlet at low tide.');
+  add('West/June','Tides.csv','time,height_m\r\n08:00,1.1\r\n14:00,2.8\r\n');
+  return files;
+}
+
+let state={items:sampleFiles(),sample:true,depth:1,sep:'_',query:'',issues:false,page:0};
+let rows=[], job=null, message=null, detailRow=null;
+const historyStack=[];
+const pageSize=25;
+function change(fields) {
+  const previous = historyStack.at(-1);
+  // Retain at most one earlier batch of File references for restore.
+  if (fields.items && previous && previous.items!==state.items) historyStack.length=0;
+  historyStack.push({...state,scroll:$('#sheet').scrollTop});
+  if (historyStack.length>20) historyStack.shift();
+  Object.assign(state,fields);
+  message=null;
+  rebuild();
+}
+function replace(items,sample=false) {
+  change({items,sample,query:'',issues:false,page:0});
+}
+function rebuild() {
+  rows=state.items.length ? plan(state.items,state.depth,state.sep) : [];
+  render();
+  $('#sheet').scrollTop=0;
+}
+function fileSize(n) {
+  const k=n>=1048576?1048576:n>=1024?1024:1;
+  return (n/k).toLocaleString(language,{maximumFractionDigits:1})+' '+(k===1?'B':k===1024?'KiB':'MiB');
+}
+function badge() {
+  const roots=new Set(rows.map(r=>r.rootIndex));
+  const el=$('#badge');
+  el.hidden=!rows.length;
+  el.textContent=state.sample?t('demo'):!rows[0]?.parts.length?t('single'):roots.size>1?t('many'):rows[0].parts[0];
+  el.classList.toggle('real',!state.sample);
+  el.title=el.textContent;
+}
+function tree(row) {
+  $('#example').hidden=!row;
+  if (!row) return;
+  const nodes=$('#tree');
+  nodes.replaceChildren();
+  const start=Math.max(0,row.parts.length-3);
+  const shown=row.parts.slice(start);
+  if (start) shown[0]='… / '+shown[0];
+  shown.push(row.original);
+  shown.forEach((name,i)=>{
+    const last=i===shown.length-1;
+    const active=!last && i+start>=row.parts.length-row.active.length;
+    const line=tag('div','flex branch'+(active?' active':''));
+    line.style.marginLeft=(i*23)+'px';
+    line.append(glyph(last?'page':'folder'),tag('bdi','clip',name));
+    line.title=name;
+    nodes.append(line);
+  });
+  $('#result').replaceChildren(glyph('arrow'),tag('bdi','clip',row.output));
+  $('#result').title=row.output;
+}
+function showOutput(el,row) {
+  const prefix=row.output.startsWith(row.prefix) ? row.prefix : '';
+  if (prefix) el.append(tag('span','prefix',prefix));
+  const rest=row.output.slice(prefix.length);
+  const pos=row.suffix ? rest.lastIndexOf(row.suffix) : -1;
+  if (pos<0) el.append(rest);
+  else el.append(rest.slice(0,pos),tag('mark','',row.suffix),rest.slice(pos+row.suffix.length));
+}
+function makeRow(row) {
+  const tr=tag('tr');
+  const name=tag('div','source flex');
+  const location=tag('div');
+  location.append(tag('strong','clip',row.original),tag('small','clip',row.parts.join(' / ')||'—'));
+  name.append(docIcon(row.original),location);
+  name.title=row.path;
+  tr.insertCell().append(name);
+  tr.insertCell().append(glyph('arrow'));
+  const output=tag('bdi','clip new');
+  showOutput(output,row);
+  output.title=row.output;
+  tr.insertCell().append(output);
+  const reason=['case','duplicate','reserved','shortened','unsafe','longPath','root','shallow'].find(k=>row.issues.includes(k));
+  const status=tag('span','flex status'+(reason?' warn':''));
+  status.append(glyph(reason?'warn':'check'),t(reason||'ready'));
+  tr.insertCell().append(status);
+  const button=tag('button','more');
+  button.setAttribute('aria-label',t('view',{name:row.output}));
+  button.append(glyph('right'));
+  tr.insertCell().append(button);
+  tr.onclick=()=>{button.focus({preventScroll:true});openDialog(row)};
+  return tr;
+}
+function preview() {
+  const count=rows.length;
+  const checks=rows.filter(row=>row.issues.length).length;
+  const q=fold(state.query.trim());
+  const filtered=rows.filter(r=>(!state.issues||r.issues.length)&&(!q||fold(r.path).includes(q)||fold(r.output).includes(q)));
+  const n=filtered.length;
+  const pages=Math.ceil(n/pageSize);
+  state.page=Math.max(0,Math.min(state.page,pages-1));
+  const start=pageSize*state.page;
+  $('#all').setAttribute('aria-pressed',!state.issues);
+  $('#issues').setAttribute('aria-pressed',state.issues);
+  $('#issues').classList.toggle('has',!!checks);
+  $('#count').textContent=count;
+  $('#warnCount').textContent=checks;
+  $('#grid').hidden=!n;
+  $('#blank').hidden=!!n;
+  $('#blank h2').textContent=t(count?'noMatch':'noBatch');
+  $('#blank p').textContent=t(count?'noMatchText':'noBatchText');
+  $('#recover').textContent=t(count?'reset':'choose');
+  $('#rows').replaceChildren(...filtered.slice(start,start+pageSize).map(makeRow));
+  $('#pages').hidden=!n;
+  $('#range').textContent=t('range',{start:start+1,end:Math.min(start+pageSize,n),matches:n});
+  $('#pager').hidden=pages<=1;
+  $('#page').textContent=state.page+1+' / '+pages;
+  $('#prev').disabled=!state.page;
+  $('#next').disabled=state.page>=pages-1;
+  $('#total').textContent=count?t(count===1?'one':'total',{n:count,size:fileSize(rows.reduce((s,r)=>s+r.file.size,0))}):t('noExport');
+  $('#detail').textContent=t(n<count?'filtered':state.sample?'sampleExport':'detail');
+  tree(filtered[start]||rows[0]);
+}
+function render() {
+  const y=$('#sheet').scrollTop;
+  document.documentElement.lang=language;
+  document.title='LXParentStamp · '+t('preview');
+  each('[data-t]',el=>el.textContent=t(el.dataset.t));
+  each('[data-label]',el=>el.setAttribute('aria-label',t(el.dataset.label)));
+  $('#en').setAttribute('aria-pressed',language==='en');
+  $('#zh').setAttribute('aria-pressed',language==='zh-CN');
+  $('#search').placeholder=t('search');
+  $('#search').value=state.query;
+  $('#separator').value=state.sep;
+  each('[data-depth]',el=>el.setAttribute('aria-pressed',Number(el.dataset.depth)===state.depth));
+  $('#sample').hidden=state.sample;
+  $('#intro').textContent=t(state.sample?'introSample':'intro');
+  badge();
+  preview();
+  updateMessage();
+  $('#sheet').scrollTop=y;
+  if ($('dialog').open) fillDialog();
+}
+function updateMessage() {
+  const busy=!!job;
+  each('#choose,#separator,[data-depth],#sample,#recover',el=>el.disabled=busy);
+  $('#clear').disabled=busy||!rows.length;
+  $('#undo').disabled=busy||!historyStack.length;
+  $('#export').disabled=busy||!rows.length;
+  const box=$('#message');
+  box.hidden=!busy&&!message;
+  box.dataset.kind=busy?'busy':message?.kind||'info';
+  $('#message span').textContent=job?t(job.kind,{n:job.n,total:rows.length}):message?t(message.key):'';
+  $('#dismiss').textContent=t(busy?'cancel':'dismiss');
+}
+function notify(key,kind='info') {
+  message=key?{key,kind}:null;
+  updateMessage();
+}
+function fillDialog() {
+  const body=$('#dialogBody');
+  body.replaceChildren();
+  function block(title,value,data=false) {
+    body.append(tag('h3','',t(title)),tag(data?'bdi':'p','',value));
+  }
+  const row=detailRow;
+  $('#dialogTitle').textContent=t(row?'paths':'guide');
+  if (!row) {
+    for (let i=1;i<=3;i++) block('step'+i,t('help'+i));
+    block('privacy',t('help4')+' '+t('limits')+'.');
+    return;
+  }
+  block('sourcePath',row.path,true);
+  if (rows.some(r=>r.rootIndex>1)) block('inputIndex',String(row.rootIndex));
+  block('copyPath','copies/'+row.output,true);
+  block('size',fileSize(row.file.size));
+  if (!row.issues.length) block('why',t('whyReady'));
+  else {
+    const list=tag('ul');
+    for (const k of row.issues) list.append(tag('li','',t('clean'+k[0].toUpperCase()+k.slice(1))));
+    body.append(tag('h3','',t('why')),list);
+  }
+}
+function openDialog(row) {
+  detailRow=row;
+  fillDialog();
+  $('dialog').showModal();
+}
+function setLanguage(value, remember) {
+  language=value==='zh-CN'?'zh-CN':'en';
+  if (remember) {
+    try { localStorage.setItem(preference,language); }
+    catch { if (!job) message={key:'notice',kind:'info'}; }
+  }
+  render();
+}
+$('#en').onclick=()=>setLanguage('en',true);
+$('#zh').onclick=()=>setLanguage('zh-CN',true);
+window.addEventListener('storage',e=>{if (e.key===preference) setLanguage(e.newValue,false)});
+$('#help').onclick=()=>openDialog(null);
+$('#close').onclick=()=>$('dialog').close();
+$('dialog').onclose=()=>{detailRow=null};
+$('#choose').onclick=()=>$('#picker').click();
+$('#sample').onclick=()=>replace(sampleFiles(),true);
+$('#clear').onclick=()=>{replace([]);notify('cleared');$('#undo').focus()};
+$('#undo').onclick=()=>{
+  const prev=historyStack.pop();
+  if (!prev) return;
+  state=prev;
+  rebuild();
+  $('#sheet').scrollTop=prev.scroll;
+  notify('restored');
+};
+each('[data-depth]',el=>el.onclick=()=>{
+  const depth=Number(el.dataset.depth);
+  if (state.depth!==depth) change({depth});
+});
+$('#separator').onchange=e=>change({sep:e.target.value});
+function filter(fields) {
+  Object.assign(state,{page:0},fields);
+  $('#search').value=state.query;
+  preview();
+  $('#sheet').scrollTop=0;
+}
+$('#search').oninput=e=>filter({query:e.target.value});
+$('#issues').onclick=()=>filter({issues:true});
+$('#all').onclick=()=>filter({issues:false});
+$('#next').onclick=()=>filter({page:state.page+1});
+$('#prev').onclick=()=>filter({page:state.page-1});
+$('#recover').onclick=()=>{
+  if (!rows.length) $('#picker').click();
+  else {filter({query:'',issues:false});$('#search').focus()}
+};
+$('#dismiss').onclick=()=>{
+  if (job) job.cancelled=true;
+  else notify(null);
+};
+
+async function task(kind,work) {
+  if (job) return;
+  job={kind,n:0,cancelled:false};
+  message=null;
+  updateMessage();
+  let last=performance.now();
+  function progress(n) {
+    if (job.cancelled) throw Error('stopped');
+    job.n=n;
+    if (performance.now()-last>55) {
+      last=performance.now();
+      updateMessage();
+    }
+  }
+  try {
+    await new Promise(ok=>setTimeout(ok,25));
+    progress(0);
+    await work(progress);
+  } catch(e) {
+    const key=job.cancelled?'stopped':['empty','invalid','limit'].includes(e.message)?e.message:'read';
+    message={key,kind:key==='stopped'?'info':'error'};
+  } finally {
+    job=null;
+    updateMessage();
+  }
+}
+function loadBatch(getItems) {
+  return task('reading',async progress=>{
+    const items=await getItems(progress);
+    validate(items);
+    progress(items.length);
+    replace(items);
+  });
+}
+$('#picker').onchange=e=>{
+  const files=Array.from(e.target.files);
+  e.target.value='';
+  if (files.length) loadBatch(()=>files.map(file=>({path:file.webkitRelativePath||file.name,file})));
+};
+window.addEventListener('dragover',e=>{
+  e.preventDefault();
+  if (job||$('dialog').open) return;
+  if (e.dataTransfer.types.includes('Files')) {
+    e.dataTransfer.dropEffect='copy';
+    $('#drag').hidden=false;
+  }
+});
+window.addEventListener('dragleave',e=>{if(!e.relatedTarget) $('#drag').hidden=true});
+window.addEventListener('drop',e=>{
+  e.preventDefault();
+  $('#drag').hidden=true;
+  if (job||$('dialog').open) return;
+  // Request all handles in the drop event, before yielding control to the browser.
+  const items=Array.from(e.dataTransfer.items).filter(i=>i.kind==='file');
+  const request=Promise.all(items.map(async i=>i.getAsFileSystemHandle
+    ? i.getAsFileSystemHandle() : i.webkitGetAsEntry?.())).catch(()=>null);
+  loadBatch(async progress=>{
+    const entries=await request;
+    if (!entries) throw Error('read');
+    return readEntries(entries,progress);
+  });
+});
+$('#export').onclick=()=>task('packing',async progress=>{
+  const blob=await archive(rows,language,progress);
+  progress(rows.length);
+  const a=tag('a');
+  a.href=URL.createObjectURL(blob);
+  a.download='LXParentStamp-'+new Date().toISOString().replace(/[-:.]/g,'')+'-'+
+    crypto.getRandomValues(new Uint32Array(1))[0].toString(16)+'.zip';
+  document.body.append(a);
+  try {a.click()}
+  finally {a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
+  notify('done');
+});
+rebuild();
+</script>
+</body>
+</html>
