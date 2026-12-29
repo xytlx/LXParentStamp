@@ -1,5 +1,8 @@
 # LXParentStamp · 按父目录批量命名
 
+**0.1.1**  在离线网页按 **Alt + /**，输入按钮或输入框名称，按回车即可定位。不会自动执行操作。按 Esc 返回。 支持系统的减少动画设置。
+
+
 [下载独立程序](https://github.com/xytlx/LXParentStamp/releases/latest/download/LXParentStamp.html) · [English](README.md)
 
 1. 保存 `LXParentStamp.html`，在 Windows 上双击，用桌面版 Edge 或 Chrome 打开。无需安装、联网或登录。首次使用默认英文，右上角可选“简体中文”，切换时保留当前工作。浏览器允许时会在本机记住选择。
